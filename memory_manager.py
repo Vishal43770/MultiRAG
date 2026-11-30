@@ -38,7 +38,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-MODEL_NAME = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+MODEL_NAME = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
 groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
 # Context Window & Token Budget Configurations (50% of Llama 3.3 70B's 128k = 65,536 tokens)
@@ -262,6 +262,11 @@ class MemoryManager:
         Strictly ignores temporary chit-chat or single-turn topics, and deduplicates existing facts.
         """
         if not groq_client or len(user_text.strip()) < 6:
+            return
+
+        # Skip questions and task instructions to preserve Groq OTPM quota
+        low = user_text.strip().lower()
+        if low.endswith("?") or any(low.startswith(w) for w in ["can you", "what", "how", "give", "show", "tell", "explain", "why", "when", "who", "which", "where", "is ", "are ", "please "]):
             return
 
         prompt = (

@@ -30,6 +30,7 @@ import time
 import uuid
 import json
 import shutil
+import hashlib
 import threading
 import traceback
 from typing import List, Dict, Any, Optional
@@ -71,6 +72,7 @@ from guardrails import validate_query_safety, sanitize_input, is_conversational_
 from model_router import route_query_model, FAST_MODEL, HEAVY_MODEL, VISION_MODEL
 from image_handler import process_image_file
 from bm25_retriever import BM25Retriever, hybrid_search_rrf
+from ui.thinking_engine import analyze_query_thoughts, retrieval_thoughts, model_thoughts
 
 try:
     from pdf_graph_rag import (
@@ -151,8 +153,8 @@ VERIFIED_MODEL = find_verified_working_groq_model()
 # Media Directory for Ingested Files
 MEDIA_DIR = os.path.join(BASE_DIR, "extracted_media")
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
-STATIC_DIR = os.path.join(BASE_DIR, "static")
-TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
+STATIC_DIR = os.path.join(BASE_DIR, "ui", "static")
+TEMPLATES_DIR = os.path.join(BASE_DIR, "ui", "templates")
 os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(STATIC_DIR, exist_ok=True)
@@ -193,7 +195,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Media & Static Asset Serving
+# Media & Static Asset Serving (with no-cache for dev to prevent stale JS/CSS)
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request as StarletteRequest
+
+class NoCacheStaticMiddleware(BaseHTTPMiddleware):
+    """Force no-cache on all /static/ assets so browsers never serve stale JS/CSS."""
+    async def dispatch(self, request: StarletteRequest, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
+app.add_middleware(NoCacheStaticMiddleware)
+
 if os.path.exists(STATIC_DIR):
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 if os.path.exists(UPLOAD_DIR):
@@ -221,7 +238,7 @@ class ChatRequest(BaseModel):
     query: str = Field(..., description="The user question or instruction")
     user_id: str = Field(default="default_user", description="Identifier for user persona/preferences")
     conversation_id: Optional[str] = Field(default=None, description="Conversation session ID (auto-generated if None)")
-    similarity_threshold: float = Field(default=0.70, ge=0.0, le=1.0, description="Minimum cosine similarity threshold")
+    similarity_threshold: float = Field(default=0.75, ge=0.0, le=1.0, description="Minimum cosine similarity threshold (fixed at >= 0.75)")
     source_filter: Optional[List[str]] = Field(default=None, description="Restrict retrieval to specific source filenames")
     forced_model: Optional[str] = Field(default=None, description="Pin to a specific model (e.g. 8b, 70b)")
     stream: bool = Field(default=True, description="Enable real-time token streaming")
@@ -307,11 +324,12 @@ async def chat_endpoint(req: ChatRequest):
     matches = []
 
     if not is_chit_chat:
-        # Tri-Hybrid Retrieval: pgvector Dense + BM25 Sparse Search (RRF)
+        # Tri-Hybrid Retrieval: pgvector Dense + BM25 Sparse Search (RRF) with fixed >= 0.75 floor
+        effective_threshold = max(req.similarity_threshold, 0.75)
         matches = hybrid_search_rrf(
             query=user_query,
             top_k=3,
-            min_score=req.similarity_threshold,
+            min_score=effective_threshold,
             source_filter=req.source_filter,
         )
 
@@ -321,7 +339,7 @@ async def chat_endpoint(req: ChatRequest):
             last_user_msgs = [m["content"] for m in history if m["role"] == "user"]
             if last_user_msgs and len(user_query.split()) >= 2:
                 expanded = f"{last_user_msgs[-1]} {user_query}"
-                matches = hybrid_search_rrf(expanded, top_k=3, min_score=req.similarity_threshold)
+                matches = hybrid_search_rrf(expanded, top_k=3, min_score=effective_threshold)
 
         # Hybrid Retrieval: Neo4j Graph Traversal
         if PDF_RAG_AVAILABLE:
@@ -429,7 +447,41 @@ async def chat_endpoint(req: ChatRequest):
     # 5. Real-Time Token Streaming Path (SSE)
     if req.stream:
         def stream_generator():
-            # Send metadata packet first
+            # 1. Emit Live Thinking Steps for Query Understanding
+            for thought in analyze_query_thoughts(user_query, is_chit_chat):
+                yield f"data: {json.dumps(thought)}\n\n"
+
+            # 2. Emit Live Thinking Steps for Retrieval & Reranking
+            if not is_chit_chat:
+                v_c = len([m for m in matches if "vector" in m.get("retrieval_method", "")])
+                b_c = len([m for m in matches if "bm25" in m.get("retrieval_method", "")])
+                g_c = len([m for m in matches if "graph" in m.get("retrieval_method", "")])
+                for thought in retrieval_thoughts(
+                    matches=matches,
+                    vector_count=v_c,
+                    bm25_count=b_c,
+                    graph_count=g_c,
+                    retrieved_images=[os.path.basename(p) for p in retrieved_images]
+                ):
+                    yield f"data: {json.dumps(thought)}\n\n"
+
+                # 3. Emit Dynamic Retrieval Tool Chips
+                chips = []
+                if v_c > 0:
+                    chips.append({"type": "vector", "label": "pgvector", "count": f"{v_c} chunks"})
+                if b_c > 0:
+                    chips.append({"type": "keyword", "label": "BM25 Keyword", "count": f"{b_c} chunks"})
+                if g_c > 0:
+                    chips.append({"type": "graph", "label": "Neo4j Graph", "count": f"{g_c} nodes"})
+                yield f"data: {json.dumps({'type': 'chips', 'chips': chips})}\n\n"
+            else:
+                chips = [{"type": "intent", "label": "Conversational Intent", "count": "0 DB queries"}]
+                yield f"data: {json.dumps({'type': 'chips', 'chips': chips})}\n\n"
+
+            # 4. Emit Model Routing Thought
+            yield f"data: {json.dumps(model_thoughts(selected_model, len(rag_context.split())))}\n\n"
+
+            # 5. Send Context Metadata
             meta_event = {
                 "type": "meta",
                 "conversation_id": conv_id,
@@ -449,26 +501,41 @@ async def chat_endpoint(req: ChatRequest):
                         model=active_model,
                         messages=full_messages,
                         temperature=0.2,
-                        max_tokens=2048,
+                        max_tokens=800,
                         frequency_penalty=0.1,
                         stream=True,
                     )
                 except Exception as model_err:
                     err_str = str(model_err).lower()
-                    if any(k in err_str for k in ["model_not_found", "404", "decommissioned", "model_terms_required"]):
+                    if "rate_limit" in err_str or "429" in err_str:
+                        time.sleep(1.2)
+                        stream_res = groq_client.chat.completions.create(
+                            model=active_model,
+                            messages=full_messages,
+                            temperature=0.2,
+                            max_tokens=500,
+                            frequency_penalty=0.1,
+                            stream=True,
+                        )
+                    elif any(k in err_str for k in ["model_not_found", "404", "decommissioned", "model_terms_required"]):
                         active_model = VERIFIED_MODEL
                         stream_res = groq_client.chat.completions.create(
                             model=active_model,
                             messages=full_messages,
                             temperature=0.2,
-                            max_tokens=2048,
+                            max_tokens=800,
                             frequency_penalty=0.1,
                             stream=True,
                         )
                     else:
                         raise model_err
 
+                stream_usage = None
                 for chunk in stream_res:
+                    if hasattr(chunk, "x_groq") and getattr(chunk.x_groq, "usage", None):
+                        stream_usage = chunk.x_groq.usage
+                    elif getattr(chunk, "usage", None):
+                        stream_usage = chunk.usage
                     if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
                         token_text = chunk.choices[0].delta.content
                         accumulated_tokens.append(token_text)
@@ -479,16 +546,39 @@ async def chat_endpoint(req: ChatRequest):
 
             full_answer = "".join(accumulated_tokens)
             latency_ms = round((time.perf_counter() - start_time) * 1000, 1)
-            token_count = int(len(full_answer.split()) * 1.3)
+            est_context_tokens = int(len(rag_context.split()) * 1.3) if rag_context else 0
+            est_all_input = sum(int(len(str(m.get("content", "")).split()) * 1.3) for m in full_messages)
+            est_output = max(len(accumulated_tokens), int(len(full_answer.split()) * 1.3))
+
+            if stream_usage:
+                input_tokens = int(getattr(stream_usage, "prompt_tokens", est_all_input) or est_all_input)
+                output_tokens = int(getattr(stream_usage, "completion_tokens", est_output) or est_output)
+                total_tokens = int(getattr(stream_usage, "total_tokens", input_tokens + output_tokens) or (input_tokens + output_tokens))
+            else:
+                input_tokens = est_all_input
+                output_tokens = est_output
+                total_tokens = input_tokens + output_tokens
+
+            context_tokens = min(input_tokens, est_context_tokens)
+            prompt_tokens = max(0, input_tokens - context_tokens)
+            tokens_per_sec = round(output_tokens / max(0.05, latency_ms / 1000.0))
+
             done_event = {
                 "type": "done",
                 "latency_ms": latency_ms,
-                "tokens": {"input": 0, "output": token_count, "total": token_count},
+                "tokens": {
+                    "prompt_tokens": prompt_tokens,
+                    "context_tokens": context_tokens,
+                    "input": input_tokens,
+                    "output": output_tokens,
+                    "total": total_tokens,
+                    "tokens_per_sec": tokens_per_sec,
+                },
             }
-            # Yield done immediately so client receives completion without waiting for memory processing
+            # Yield done immediately so client receives completion without waiting
             yield f"data: {json.dumps(done_event)}\n\n"
 
-            # Record turn in conversation memory asynchronously in background thread
+            # 6. Record turn in conversation memory asynchronously in background thread
             def persist_turn_async():
                 try:
                     stored_answer = full_answer
@@ -511,7 +601,7 @@ async def chat_endpoint(req: ChatRequest):
                 model=selected_model,
                 messages=full_messages,
                 temperature=0.2,
-                max_tokens=2048,
+                max_tokens=800,
                 frequency_penalty=0.1,
             )
         except Exception as groq_err:
@@ -522,7 +612,7 @@ async def chat_endpoint(req: ChatRequest):
                     model=selected_model,
                     messages=full_messages,
                     temperature=0.2,
-                    max_tokens=2048,
+                    max_tokens=800,
                     frequency_penalty=0.1,
                 )
             else:
@@ -574,7 +664,7 @@ async def upload_document(
     file: UploadFile = File(...),
     user_id: str = Form("default_user")
 ):
-    """Upload and ingest a PDF or Image into pgvector and Neo4j."""
+    """Upload and ingest a PDF or Image into pgvector and Neo4j with SHA-256 cryptographic data deduplication."""
     ext = os.path.splitext(file.filename)[1].lower()
     allowed_exts = [".pdf", ".png", ".jpg", ".jpeg", ".webp"]
     if ext not in allowed_exts:
@@ -583,15 +673,51 @@ async def upload_document(
             detail=f"Unsupported file type '{ext}'. Allowed: {allowed_exts}"
         )
 
+    # 1. Cryptographic Data Deduplication (SHA-256 on raw document bytes, not filename)
+    file_bytes = await file.read()
+    file_hash = hashlib.sha256(file_bytes).hexdigest()
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS document_hashes (
+            file_hash TEXT PRIMARY KEY,
+            filename TEXT,
+            chunk_count INT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+    conn.commit()
+
+    cur.execute("SELECT filename, chunk_count FROM document_hashes WHERE file_hash = %s", (file_hash,))
+    existing_entry = cur.fetchone()
+
+    if existing_entry:
+        matched_filename, existing_chunks = existing_entry
+        cur.close()
+        conn.close()
+        print(f"🔒 [Cryptographic SHA-256 Match]: Document content matches '{matched_filename}' (Hash: {file_hash[:8]}...). Skipping reprocessing.")
+        return {
+            "status": "already_indexed",
+            "filename": file.filename,
+            "matched_existing": matched_filename,
+            "chunks_indexed": existing_chunks,
+            "file_hash": file_hash[:16],
+            "message": f"Document content is already indexed (SHA-256: {file_hash[:8]}...). Ready instantly from database ({existing_chunks} chunks)."
+        }
+
+    # Save to disk
     saved_path = os.path.join(UPLOAD_DIR, file.filename)
     with open(saved_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+        buffer.write(file_bytes)
 
     indexed_count = 0
 
     try:
         if ext == ".pdf":
             if not PDF_RAG_AVAILABLE:
+                cur.close()
+                conn.close()
                 raise HTTPException(status_code=500, detail="PDF processing module unavailable.")
             
             extractor = MultimodalPDFExtractor(saved_path)
@@ -599,8 +725,6 @@ async def upload_document(
             chunks = chunker.process_document(extractor)
 
             # Insert into PostgreSQL pgvector
-            conn = get_db_connection()
-            cur = conn.cursor()
             insert_sql = """
                 INSERT INTO document_chunks (id, source, text, embedding, metadata)
                 VALUES (%s, %s, %s, %s::vector, %s::jsonb)
@@ -619,8 +743,6 @@ async def upload_document(
                 })
                 cur.execute(insert_sql, (ch["id"], extractor.doc_name, ch["text"], vec, meta_json))
             conn.commit()
-            cur.close()
-            conn.close()
 
             # Insert into Neo4j if available
             try:
@@ -638,6 +760,15 @@ async def upload_document(
             chunks_count = process_image_file(saved_path)
             indexed_count = chunks_count or 1
 
+        # Record cryptographic hash into PostgreSQL
+        cur.execute(
+            "INSERT INTO document_hashes (file_hash, filename, chunk_count) VALUES (%s, %s, %s) ON CONFLICT (file_hash) DO NOTHING",
+            (file_hash, file.filename, indexed_count)
+        )
+        conn.commit()
+        cur.close()
+        conn.close()
+
         # Refresh BM25 index with newly ingested documents
         try:
             BM25Retriever.get_instance().reload()
@@ -645,13 +776,18 @@ async def upload_document(
             print(f"⚠️ BM25 reload warning: {bm25_err}")
 
     except Exception as e:
+        if not cur.closed:
+            cur.close()
+        if not conn.closed:
+            conn.close()
         raise HTTPException(status_code=500, detail=f"Failed to process document: {e}")
 
     return {
         "status": "success",
         "filename": file.filename,
         "chunks_indexed": indexed_count,
-        "message": f"Successfully indexed '{file.filename}' into PostgreSQL and Neo4j."
+        "file_hash": file_hash[:16],
+        "message": f"Successfully indexed '{file.filename}' into PostgreSQL and Neo4j ({indexed_count} chunks)."
     }
 
 
