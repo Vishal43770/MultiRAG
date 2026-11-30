@@ -1,0 +1,665 @@
+:root {
+  --bg: #0d1117;
+  --sidebar: #161b22;
+  --card: #21262d;
+  --border: #30363d;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #238636;
+  --accent-hover: #2ea043;
+  --user-bubble: #1f6feb;
+  --bot-bubble: #161b22;
+  --brand-blue: #58a6ff;
+  --evidence-green: #7ee787;
+  --danger: #f85149;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+body {
+  display: flex;
+  height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+
+/* ==========================================================================
+   Sidebar Styling
+   ========================================================================== */
+#sidebar {
+  width: 280px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  position: relative;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+#sidebar.collapsed {
+  width: 0;
+  padding: 0;
+  margin: 0;
+  border-right: none;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sidebar-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.brand {
+  font-size: 1.05rem;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--brand-blue);
+}
+
+.icon-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  border-radius: 6px;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: 0.15s;
+  flex-shrink: 0;
+}
+
+.icon-btn:hover {
+  background: var(--card);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.btn {
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 8px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.9rem;
+  transition: 0.2s;
+  text-align: center;
+}
+
+.btn:hover {
+  background: #30363d;
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+
+.btn-primary:hover {
+  background: var(--accent-hover);
+}
+
+.slider-container {
+  margin: 14px 0 6px 0;
+  padding: 10px;
+  background: var(--card);
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+
+.slider-header {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.slider-header .val {
+  color: var(--brand-blue);
+  font-weight: bold;
+}
+
+.slider-range {
+  width: 100%;
+  accent-color: var(--brand-blue);
+  cursor: pointer;
+}
+
+.conv-list {
+  flex: 1;
+  overflow-y: auto;
+  margin: 16px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.conv-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.85rem;
+  background: transparent;
+  border: 1px solid transparent;
+}
+
+.conv-item:hover,
+.conv-item.active {
+  background: var(--card);
+  border-color: var(--border);
+}
+
+.conv-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.del-btn {
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.del-btn:hover {
+  color: var(--danger);
+  background: #30363d;
+}
+
+.sidebar-footer {
+  font-size: 0.75rem;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  line-height: 1.6;
+}
+
+.sidebar-footer a {
+  color: var(--brand-blue);
+  text-decoration: none;
+}
+
+.sidebar-footer a:hover {
+  text-decoration: underline;
+}
+
+/* ==========================================================================
+   Main Chat View
+   ========================================================================== */
+#main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  position: relative;
+  min-width: 0;
+}
+
+#header {
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.9rem;
+}
+
+#header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+#thread-id {
+  color: var(--brand-blue);
+  font-family: monospace;
+}
+
+#header-subtitle {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+#chat-thread {
+  flex: 1;
+  overflow-y: auto;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.msg {
+  display: flex;
+  flex-direction: column;
+  max-width: 82%;
+  line-height: 1.5;
+  font-size: 0.95rem;
+}
+
+.msg.user {
+  align-self: flex-end;
+}
+
+.msg.bot {
+  align-self: flex-start;
+}
+
+.msg .bubble {
+  padding: 12px 16px;
+  border-radius: 12px;
+  word-break: break-word;
+}
+
+.msg.user .bubble {
+  background: var(--user-bubble);
+  color: white;
+  border-bottom-right-radius: 2px;
+}
+
+.msg.bot .bubble {
+  background: var(--bot-bubble);
+  border: 1px solid var(--border);
+  border-bottom-left-radius: 2px;
+  line-height: 1.6;
+}
+
+/* Markdown Typography & Structure in Bot Bubble */
+.msg.bot .bubble p {
+  margin: 10px 0;
+}
+
+.msg.bot .bubble p:first-child {
+  margin-top: 0;
+}
+
+.msg.bot .bubble p:last-child {
+  margin-bottom: 0;
+}
+
+.msg.bot .bubble h1,
+.msg.bot .bubble h2,
+.msg.bot .bubble h3,
+.msg.bot .bubble h4 {
+  color: var(--brand-blue);
+  margin: 16px 0 8px 0;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.msg.bot .bubble h1:first-child,
+.msg.bot .bubble h2:first-child,
+.msg.bot .bubble h3:first-child {
+  margin-top: 0;
+}
+
+.msg.bot .bubble h1 {
+  font-size: 1.25rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 6px;
+}
+
+.msg.bot .bubble h2 {
+  font-size: 1.15rem;
+  border-bottom: 1px solid #21262d;
+  padding-bottom: 4px;
+}
+
+.msg.bot .bubble h3 {
+  font-size: 1.05rem;
+}
+
+.msg.bot .bubble h4 {
+  font-size: 0.95rem;
+}
+
+.msg.bot .bubble ul,
+.msg.bot .bubble ol {
+  margin: 10px 0;
+  padding-left: 24px;
+}
+
+.msg.bot .bubble li {
+  margin: 5px 0;
+  line-height: 1.55;
+}
+
+.msg.bot .bubble li > p {
+  margin: 2px 0;
+}
+
+.msg.bot .bubble table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 14px 0;
+  font-size: 0.9rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.msg.bot .bubble th {
+  background: #1f242c;
+  color: var(--brand-blue);
+  font-weight: 600;
+  text-align: left;
+  padding: 8px 12px;
+  border-bottom: 2px solid var(--border);
+}
+
+.msg.bot .bubble td {
+  padding: 8px 12px;
+  border-bottom: 1px solid #21262d;
+  background: #161b22;
+}
+
+.msg.bot .bubble tr:nth-child(even) td {
+  background: #0d1117;
+}
+
+.msg.bot .bubble blockquote {
+  border-left: 3px solid var(--brand-blue);
+  padding: 6px 14px;
+  margin: 10px 0;
+  color: var(--muted);
+  background: #0d1117;
+  border-radius: 0 4px 4px 0;
+}
+
+.msg.bot .bubble hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 16px 0;
+}
+
+.meta-tag {
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-top: 4px;
+  display: flex;
+  gap: 8px;
+}
+
+.sources-box {
+  margin-top: 8px;
+  font-size: 0.8rem;
+  background: #090d13;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  color: var(--evidence-green);
+}
+
+/* ==========================================================================
+   Image Evidence & Diagram Cards
+   ========================================================================== */
+.image-evidence-box {
+  margin-top: 10px;
+  padding: 12px;
+  background: #0d1117;
+  border: 1px solid #388bfd;
+  border-radius: 8px;
+}
+
+.image-evidence-header {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--brand-blue);
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.img-preview-card {
+  border-radius: 6px;
+  overflow: hidden;
+  background: #000;
+  border: 1px solid var(--border);
+}
+
+.img-preview-card img {
+  width: 100%;
+  max-height: 450px;
+  object-fit: contain;
+  display: block;
+  cursor: zoom-in;
+  transition: transform 0.2s ease;
+}
+
+.img-preview-card img:hover {
+  transform: scale(1.01);
+}
+
+.img-preview-footer {
+  padding: 6px 10px;
+  font-size: 0.75rem;
+  color: var(--muted);
+  background: var(--card);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.img-preview-footer a {
+  color: var(--brand-blue);
+  text-decoration: none;
+}
+
+.img-preview-footer a:hover {
+  text-decoration: underline;
+}
+
+/* ==========================================================================
+   Markdown Elements (Headings, Tables, Code, Lists, Paragraphs)
+   ========================================================================== */
+.bubble h1, .bubble h2, .bubble h3, .bubble h4 {
+  color: var(--brand-blue);
+  margin-top: 16px;
+  margin-bottom: 8px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.bubble h1 { font-size: 1.25rem; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+.bubble h2 { font-size: 1.15rem; }
+.bubble h3 { font-size: 1.05rem; }
+.bubble h4 { font-size: 0.95rem; }
+
+.bubble p {
+  margin-bottom: 10px;
+  line-height: 1.6;
+}
+
+.bubble p:last-child {
+  margin-bottom: 0;
+}
+
+.bubble ul, .bubble ol {
+  margin: 8px 0 12px 22px;
+  padding-left: 4px;
+}
+
+.bubble li {
+  margin-bottom: 6px;
+  line-height: 1.5;
+}
+
+/* Markdown Tables Styling */
+.bubble table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 14px 0;
+  background: #161b22;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+}
+
+.bubble th, .bubble td {
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
+.bubble th {
+  background: #21262d;
+  color: #79c0ff;
+  font-weight: 600;
+  border-bottom: 2px solid var(--border);
+}
+
+.bubble tr:last-child td {
+  border-bottom: none;
+}
+
+.bubble tr:nth-child(even) {
+  background: #0d1117;
+}
+
+.bubble tr:hover {
+  background: rgba(56, 139, 253, 0.08);
+}
+
+pre {
+  position: relative;
+  background: #090d13;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  padding-top: 34px;
+  margin: 12px 0;
+  overflow-x: auto;
+}
+
+code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.88em;
+  color: #e6edf3;
+}
+
+.copy-code-btn {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  background: #21262d;
+  color: #8b949e;
+  border: 1px solid #30363d;
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: 0.72rem;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  z-index: 5;
+  user-select: none;
+}
+
+pre:hover .copy-code-btn {
+  color: #c9d1d9;
+}
+
+.copy-code-btn:hover {
+  background: #30363d;
+  color: #58a6ff;
+  border-color: #58a6ff;
+}
+
+.copy-code-btn.copied {
+  color: #7ee787 !important;
+  border-color: #238636 !important;
+  background: rgba(35, 134, 54, 0.2) !important;
+}
+
+.bubble p code, .bubble li code {
+  background: #21262d;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: #f0883e;
+  border: 1px solid rgba(240, 136, 62, 0.2);
+}
+
+/* Real-Time Token Streaming Typing Cursor */
+.typing-cursor {
+  display: inline-block;
+  width: 8px;
+  height: 16px;
+  background-color: var(--brand-blue);
+  vertical-align: middle;
+  margin-left: 4px;
+  animation: blink-cursor 0.75s infinite;
+  border-radius: 2px;
+}
+
+@keyframes blink-cursor {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+/* ==========================================================================
+   Bottom Query Input Container
+   ========================================================================== */
+#input-container {
+  padding: 16px 24px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+#query-input {
+  flex: 1;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 12px 16px;
+  font-size: 0.95rem;
+  outline: none;
+}
+
+#query-input:focus {
+  border-color: var(--brand-blue);
+}
+
+#file-btn {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 1.2rem;
+  padding: 8px;
+}
+
+#file-btn:hover {
+  color: var(--text);
+}

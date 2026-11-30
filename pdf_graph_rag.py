@@ -353,6 +353,96 @@ class FlatKnowledgeGraph:
                         MERGE (c)-[:MENTIONS]->(e);
                     """, c_id=ch["id"], ent=ent)
 
+    def search_graph_by_entities(
+        self, 
+        query: str, 
+        top_k: int = 3, 
+        source_filter: Optional[List[str]] = None
+    ) -> List[Dict[str, Any]]:
+        """Query Neo4j knowledge graph by extracting entities/keywords from query."""
+        if not self.driver:
+            return []
+
+        entities = self.extract_entities(query)
+        words = [w.strip(".,;:?!'\"()[]{}") for w in query.split()]
+        stop_words = {
+            "what", "when", "where", "which", "who", "whom", "this", "that", "these", "those", 
+            "with", "from", "about", "into", "over", "after", "the", "and", "for", "give", "show", 
+            "tell", "list", "does", "have", "been", "were", "will", "would", "could", "should"
+        }
+        keywords = [w for w in words if len(w) >= 3 and w.lower() not in stop_words]
+        search_terms = list(dict.fromkeys(entities + keywords))
+
+        if not search_terms:
+            return []
+
+        cypher = """
+            MATCH (parent)-[:HAS_CHUNK]->(c:Chunk)-[:MENTIONS]->(e:Entity)
+            WHERE (
+                toLower(e.name) IN [t IN $terms | toLower(t)]
+                OR any(term IN $terms WHERE toLower(e.name) CONTAINS toLower(term))
+                OR any(term IN $terms WHERE toLower(c.text) CONTAINS toLower(term))
+            )
+        """
+        if source_filter:
+            cypher += " AND (coalesce(parent.name, parent.filename, c.source, '') IN $sources) "
+
+        cypher += """
+            RETURN DISTINCT 
+                c.id AS id,
+                c.text AS text,
+                coalesce(parent.name, parent.filename, c.source, 'Knowledge Graph') AS source,
+                coalesce(c.page_number, 1) AS page_number,
+                coalesce(c.type, 'text') AS type,
+                coalesce(c.breadcrumb, '') AS breadcrumb,
+                collect(DISTINCT e.name) AS matched_entities
+            LIMIT $limit
+        """
+        try:
+            with self.driver.session() as session:
+                result = session.run(
+                    cypher, 
+                    terms=search_terms, 
+                    sources=source_filter or [], 
+                    limit=top_k
+                )
+                records = []
+                for record in result:
+                    matched_ents = record.get("matched_entities", [])
+                    meta = {
+                        "page_number": record.get("page_number", 1),
+                        "type": record.get("type", "text"),
+                        "breadcrumb": record.get("breadcrumb", ""),
+                        "matched_entities": matched_ents,
+                        "retrieval_type": "graph_traversal",
+                    }
+                    records.append({
+                        "id": record["id"],
+                        "source": f"{record.get('source', 'Knowledge Graph')} [Graph/Neo4j]",
+                        "text": record["text"],
+                        "score": 0.95,
+                        "metadata": meta,
+                    })
+                return records
+        except Exception:
+            return []
+
+
+def search_graph(query: str, top_k: int = 3, source_filter: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Query Neo4j graph without raising exceptions if offline."""
+    if not NEO4J_AVAILABLE:
+        return []
+    try:
+        graph = FlatKnowledgeGraph()
+        if not graph.connect():
+            return []
+        try:
+            return graph.search_graph_by_entities(query=query, top_k=top_k, source_filter=source_filter)
+        finally:
+            graph.close()
+    except Exception:
+        return []
+
 
 # ======================================================================================
 # 4. Pipeline Execution

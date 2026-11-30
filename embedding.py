@@ -49,10 +49,19 @@ def get_embedding(text: str, is_query: bool = True) -> list[float]:
     tokenizer, session = get_model()
     input_text = f"Represent this sentence for searching relevant passages: {text}" if is_query else text
 
+    # Enable truncation to the model's 512 token position limit
+    if hasattr(tokenizer, "enable_truncation"):
+        tokenizer.enable_truncation(max_length=512)
+
     encoding = tokenizer.encode(input_text)
-    #print("encoding=",encoding)
-    input_ids = np.array([encoding.ids], dtype=np.int64)
-    attention_mask = np.array([encoding.attention_mask], dtype=np.int64)
+    
+    # Safety slice to ensure exact sequence length <= 512 for ONNX position embeddings
+    max_tokens = 512
+    ids = encoding.ids[:max_tokens]
+    mask = encoding.attention_mask[:max_tokens]
+
+    input_ids = np.array([ids], dtype=np.int64)
+    attention_mask = np.array([mask], dtype=np.int64)
     token_type_ids = np.zeros_like(input_ids)
 
     inputs = {

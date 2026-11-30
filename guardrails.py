@@ -34,6 +34,29 @@ SQL_WRITE_PATTERNS = [
     r"(?i)(--|\;)\s*(drop|delete|truncate|insert|update|alter)\b",
 ]
 
+# Patterns for general conversational greetings, pleasantries, and small talk
+CONVERSATIONAL_PATTERNS = [
+    r"(?i)^(hi|hello|hey|hiya|howdy|hola|yo)\b[!?.]*$",
+    r"(?i)^(good\s+(morning|afternoon|evening|day|night))\b[!?.]*$",
+    r"(?i)^(how\s+are\s+you(\s+doing)?|how('s|\s+is)\s+it\s+going|what('s|\s+is)\s+up|how\s+do\s+you\s+do)\b[!?.]*$",
+    r"(?i)^(thanks?(\s+you)?(\s+so\s+much|\s+a\s+lot)?|thx|ty|many\s+thanks)\b[!?.]*$",
+    r"(?i)^(bye|goodbye|see\s+ya|see\s+you(\s+later)?|cya)\b[!?.]*$",
+    r"(?i)^(ok|okay|cool|great|awesome|nice|got\s+it|understood|sure)\b[!?.]*$",
+    r"(?i)^(who\s+are\s+you|what\s+is\s+your\s+name|what('s|\s+is)\s+your\s+name|what\s+can\s+you\s+do)\b[!?.]*$",
+]
+
+
+def is_conversational_query(query: str) -> bool:
+    """
+    Detect whether the input query is purely a conversational greeting, pleasantry,
+    or small talk that should NOT trigger document retrieval.
+    """
+    if not query:
+        return True
+    cleaned = query.strip()
+    return any(re.match(pattern, cleaned) for pattern in CONVERSATIONAL_PATTERNS)
+
+
 
 def validate_query_safety(query: str) -> Tuple[bool, Optional[str]]:
     """

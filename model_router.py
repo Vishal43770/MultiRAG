@@ -9,6 +9,10 @@ with ZERO static regex or hardcoded keyword lists.
 
 import os
 from typing import Tuple, Optional, List, Dict, Any
+from dotenv import load_dotenv
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 # Supported Groq Models with Dynamic API Resolution
 try:
@@ -19,19 +23,32 @@ try:
 except Exception:
     _active_models = []
 
+# Standard verified Llama models on Groq
+DEFAULT_FAST = "llama-3.1-8b-instant"
+DEFAULT_HEAVY = "llama-3.3-70b-versatile"
+
 def _resolve_model(preferred: str, fallback_keyword: str) -> str:
     if not _active_models:
         return preferred
     if preferred in _active_models:
         return preferred
-    for m in _active_models:
-        if fallback_keyword in m and "whisper" not in m and "guard" not in m:
-            return m
-    chat_models = [m for m in _active_models if not any(x in m for x in ["whisper", "guard", "vision", "embed"])]
-    return chat_models[0] if chat_models else preferred
 
-FAST_MODEL = _resolve_model(os.getenv("GROQ_FAST_MODEL", "llama-3.1-8b-instant"), "8b")
-HEAVY_MODEL = _resolve_model(os.getenv("GROQ_HEAVY_MODEL", "llama-3.3-70b-versatile"), "70b")
+    # Only consider official Meta Llama chat models (exclude audio/third-party/terms-gated models)
+    llama_models = [
+        m for m in _active_models 
+        if "llama" in m.lower() and not any(x in m.lower() for x in ["guard", "vision", "embed", "prompt", "whisper"])
+    ]
+    # Search for fallback keyword in Llama models
+    for m in llama_models:
+        if fallback_keyword in m:
+            return m
+    for m in llama_models:
+        if "8b" in m:
+            return m
+    return llama_models[0] if llama_models else DEFAULT_FAST
+
+FAST_MODEL = _resolve_model(os.getenv("GROQ_FAST_MODEL", DEFAULT_FAST), "8b")
+HEAVY_MODEL = _resolve_model(os.getenv("GROQ_HEAVY_MODEL", DEFAULT_HEAVY), "70b")
 VISION_MODEL = _resolve_model(os.getenv("GROQ_VISION_MODEL", "llama-3.2-90b-vision-preview"), "vision")
 
 
