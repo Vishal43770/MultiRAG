@@ -3,7 +3,7 @@
  * Enterprise Dark/Light Theme, SSE Streaming, Thinking Timeline, Sources Drawer & Token Telemetry.
  */
 
-let currentConvId = localStorage.getItem("current_conv_id") || "chat_" + Math.random().toString(36).substring(2, 8);
+let currentConvId = localStorage.getItem("current_conv_id") || "new_chat";
 const userId = "default_user";
 
 const threadEl = document.getElementById("thread-id");
@@ -141,7 +141,7 @@ async function switchConv(id) {
     const data = await res.json();
     if (data.messages) {
       data.messages.forEach((m) => {
-        appendMessage(m.role, m.content);
+        appendMessage(m.role, m.content, m.metadata);
       });
     }
   } catch (e) {
@@ -151,8 +151,12 @@ async function switchConv(id) {
 }
 
 function startNewChat() {
-  const newId = "chat_" + Math.random().toString(36).substring(2, 8);
-  switchConv(newId);
+  currentConvId = "new_chat";
+  localStorage.removeItem("current_conv_id");
+  if (threadEl) threadEl.innerText = "new_chat";
+  const thread = document.getElementById("chat-thread");
+  if (thread) thread.innerHTML = "";
+  loadConversations();
 }
 
 function toggleSidebar() {
@@ -250,7 +254,7 @@ function attachCopyButtons(container) {
 /* ==========================================================================
    Append Static / History Message
    ========================================================================== */
-function appendMessage(role, text) {
+function appendMessage(role, text, msgMeta = null) {
   const thread = document.getElementById("chat-thread");
   if (!thread) return;
 
@@ -260,11 +264,45 @@ function appendMessage(role, text) {
     row.innerHTML = `<div class="user-bubble">${escapeHtml(text)}</div>`;
   } else {
     row.className = "chat-row assistant-row fade-slide-in";
-    row.innerHTML = `
-      <article class="assistant-card">
-        <div class="prose-content">${formatMarkdown(text)}</div>
-      </article>
-    `;
+    const cardEl = document.createElement("article");
+    cardEl.className = "assistant-card";
+    row.appendChild(cardEl);
+
+    const hasTelemetry = msgMeta && (
+      (msgMeta.thinking_steps && msgMeta.thinking_steps.length > 0) ||
+      msgMeta.tokens ||
+      (msgMeta.chips && msgMeta.chips.length > 0) ||
+      (msgMeta.meta && msgMeta.meta.model_used)
+    );
+
+    if (hasTelemetry && window.ThinkingComponent && msgMeta.thinking_steps && msgMeta.thinking_steps.length > 0) {
+      const thinkingComponent = new window.ThinkingComponent();
+      thinkingComponent.mount(cardEl);
+      msgMeta.thinking_steps.forEach((step) => thinkingComponent.addStep(step));
+      thinkingComponent.finish();
+      thinkingComponent.collapse();
+    }
+
+    const proseEl = document.createElement("div");
+    proseEl.className = "prose-content js-prose-view";
+    proseEl.innerHTML = formatMarkdown(text);
+    cardEl.appendChild(proseEl);
+
+    if (hasTelemetry) {
+      const rawViewEl = document.createElement("div");
+      rawViewEl.className = "raw-payload-view js-raw-view";
+      cardEl.appendChild(rawViewEl);
+
+      buildCardFooterAndDrawer(cardEl, proseEl, rawViewEl, {
+        queryText: msgMeta.query || "",
+        rawAnswer: text,
+        metaData: msgMeta.meta || null,
+        toolChips: msgMeta.chips || null,
+        tokens: msgMeta.tokens || null,
+        latencyMs: msgMeta.latency_ms || 0,
+      });
+    }
+
     attachCopyButtons(row);
   }
 
@@ -557,7 +595,7 @@ async function sendQuery() {
       body: JSON.stringify({
         query: query,
         user_id: userId,
-        conversation_id: currentConvId,
+        conversation_id: currentConvId === "new_chat" ? null : currentConvId,
         similarity_threshold: 0.75,
         stream: true,
       }),
@@ -635,7 +673,10 @@ async function sendQuery() {
       }
     }
 
-    if (thinkingComponent) thinkingComponent.finish();
+    if (thinkingComponent) {
+      thinkingComponent.finish();
+      thinkingComponent.collapse();
+    }
     proseEl.innerHTML = formatMarkdown(accumulatedText);
     attachCopyButtons(proseEl);
 

@@ -130,6 +130,18 @@ class ThinkingComponent {
     }
   }
 
+  /**
+   * Collapse the thinking timeline smoothly after the response completes
+   */
+  collapse() {
+    if (this.pillBtn) {
+      this.pillBtn.setAttribute("aria-expanded", "false");
+    }
+    if (this.accordionEl) {
+      this.accordionEl.classList.remove("is-open");
+    }
+  }
+
   _escape(str) {
     return String(str)
       .replace(/&/g, "&amp;")

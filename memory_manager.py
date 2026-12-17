@@ -143,13 +143,18 @@ class MemoryManager:
     # 1. Short-Term Memory & Rolling Summarization
     # ==================================================================================
 
-    def record_turn(self, user_text: str, assistant_text: str):
+    def record_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        assistant_metadata: Optional[Dict[str, Any]] = None,
+    ):
         """Record user and assistant messages, then check if rolling summary is needed."""
         u_tokens = estimate_tokens(user_text)
         a_tokens = estimate_tokens(assistant_text)
 
         add_message(self.conversation_id, "user", user_text, u_tokens)
-        add_message(self.conversation_id, "assistant", assistant_text, a_tokens)
+        add_message(self.conversation_id, "assistant", assistant_text, a_tokens, metadata=assistant_metadata)
 
         # Trigger rolling summary if total messages exceed short-term token budget
         self._check_and_update_summary()

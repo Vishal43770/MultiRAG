@@ -11,6 +11,7 @@ Handles schema creation and CRUD operations for:
 """
 
 import os
+import json
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from typing import List, Dict, Any, Optional
@@ -57,9 +58,11 @@ def init_memory_database(dimensions: int = 1024):
             role VARCHAR(20) NOT NULL,
             content TEXT NOT NULL,
             token_count INT DEFAULT 0,
+            metadata JSONB DEFAULT '{}'::jsonb,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
+    cur.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id);")
 
     # 3. Conversation Summaries (Rolling compression)
@@ -169,15 +172,21 @@ def delete_conversation_hard(conversation_id: str, user_id: str) -> bool:
 # Messages CRUD (Short-Term Memory)
 # ======================================================================================
 
-def add_message(conversation_id: str, role: str, content: str, token_count: int = 0) -> Dict[str, Any]:
+def add_message(
+    conversation_id: str,
+    role: str,
+    content: str,
+    token_count: int = 0,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Store user or assistant message to database and update conversation timestamp."""
     conn = get_memory_db_connection()
     cur = conn.cursor(cursor_factory=RealDictCursor)
     cur.execute("""
-        INSERT INTO messages (conversation_id, role, content, token_count)
-        VALUES (%s, %s, %s, %s)
+        INSERT INTO messages (conversation_id, role, content, token_count, metadata)
+        VALUES (%s, %s, %s, %s, %s::jsonb)
         RETURNING *;
-    """, (conversation_id, role, content, token_count))
+    """, (conversation_id, role, content, token_count, json.dumps(metadata or {})))
     msg = cur.fetchone()
 
     cur.execute("""
@@ -195,7 +204,7 @@ def get_conversation_messages(conversation_id: str) -> List[Dict[str, Any]]:
     conn = get_memory_db_connection()
     cur = conn.cursor(cursor_factory=RealDictCursor)
     cur.execute("""
-        SELECT id, role, content, token_count, created_at
+        SELECT id, role, content, token_count, COALESCE(metadata, '{}'::jsonb) AS metadata, created_at
         FROM messages
         WHERE conversation_id = %s
         ORDER BY id ASC;

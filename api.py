@@ -25,6 +25,7 @@ Features:
 """
 
 import os
+import re
 import sys
 import time
 import uuid
@@ -59,6 +60,7 @@ from embedding import (
 from memory_db import (
     init_memory_database,
     list_conversations,
+    get_conversation,
     create_conversation,
     delete_conversation_hard,
     get_conversation_messages,
@@ -73,6 +75,13 @@ from model_router import route_query_model, FAST_MODEL, HEAVY_MODEL, VISION_MODE
 from image_handler import process_image_file
 from bm25_retriever import BM25Retriever, hybrid_search_rrf
 from ui.thinking_engine import analyze_query_thoughts, retrieval_thoughts, model_thoughts
+from semantic_cache import semantic_cache, is_cacheable_query
+
+try:
+    from reranker import rerank_chunks
+    RERANKER_AVAILABLE = True
+except ImportError:
+    RERANKER_AVAILABLE = False
 
 try:
     from pdf_graph_rag import (
@@ -265,6 +274,30 @@ class ConversationCreate(BaseModel):
 # Core Chat Endpoint
 # ======================================================================================
 
+_ID_STOP_WORDS = {
+    "what", "is", "are", "was", "were", "the", "a", "an", "how", "why",
+    "when", "where", "who", "can", "could", "would", "should", "you",
+    "tell", "me", "about", "explain", "describe", "give", "show", "in",
+    "on", "for", "of", "to", "do", "does", "did", "with", "this", "that",
+    "please", "hi", "hello",
+}
+
+
+def _generate_conv_id(query: str, user_id: str) -> str:
+    """Create a unique 2-3 word slug ID from the user's first question."""
+    words = re.findall(r"[a-zA-Z0-9]+", query.lower())
+    meaningful = [w for w in words if w not in _ID_STOP_WORDS]
+    chosen = meaningful[:3] if len(meaningful) >= 2 else words[:3]
+    base_id = "_".join(chosen)[:40] or f"chat_{str(uuid.uuid4())[:6]}"
+
+    candidate = base_id
+    suffix = 2
+    while get_conversation(candidate, user_id) is not None:
+        candidate = f"{base_id}_{suffix}"
+        suffix += 1
+    return candidate
+
+
 @app.post("/api/chat")
 async def chat_endpoint(req: ChatRequest):
     """
@@ -277,7 +310,10 @@ async def chat_endpoint(req: ChatRequest):
     """
     start_time = time.perf_counter()
     user_query = sanitize_input(req.query)
-    conv_id = req.conversation_id or str(uuid.uuid4())[:8]
+    if not req.conversation_id or req.conversation_id == "new_chat":
+        conv_id = _generate_conv_id(user_query, req.user_id)
+    else:
+        conv_id = req.conversation_id
 
     # 1. Safety Guardrail Validation
     is_safe, safety_msg = validate_query_safety(user_query)
@@ -321,14 +357,88 @@ async def chat_endpoint(req: ChatRequest):
 
     # 2. Conversational Intent Check (Bypass RAG for greetings & pleasantries)
     is_chit_chat = is_conversational_query(user_query)
+    cacheable_query = (not is_chit_chat) and is_cacheable_query(user_query)
+    query_embedding = None
+
+    if cacheable_query:
+        query_embedding = get_embedding(user_query, is_query=True)
+        cache_hit = semantic_cache.lookup(query_embedding, source_filter=req.source_filter)
+        if cache_hit is not None:
+            cached_entry, cache_sim = cache_hit
+            cache_img_urls = [f"/media/{os.path.basename(p)}" for p in cached_entry.images]
+            cache_reason = f"Semantic cache hit (similarity: {cache_sim:.3f}) — skipped LLM"
+
+            def persist_cached_turn(cache_thoughts=None, cache_chips=None, cache_meta=None, cache_tokens=None, cache_latency=0.0):
+                try:
+                    stored_answer = cached_entry.response_text
+                    if cached_entry.images:
+                        img_md = "\n\n" + "\n".join(
+                            [f"![{os.path.basename(p)}](/media/{os.path.basename(p)})" for p in cached_entry.images]
+                        )
+                        if "/media/" not in stored_answer:
+                            stored_answer += img_md
+                    assistant_meta = {
+                        "query": user_query,
+                        "thinking_steps": cache_thoughts or [],
+                        "chips": cache_chips or [],
+                        "meta": cache_meta or {},
+                        "tokens": cache_tokens or {"input": 0, "output": 0, "total": 0},
+                        "latency_ms": cache_latency,
+                    }
+                    memory_manager.record_turn(user_query, stored_answer, assistant_metadata=assistant_meta)
+                except Exception as mem_err:
+                    print(f"⚠️ Memory record turn error on cache hit: {mem_err}")
+
+            if req.stream:
+                def cache_stream_generator():
+                    recorded_thoughts = []
+                    for thought in analyze_query_thoughts(user_query, False):
+                        recorded_thoughts.append(thought)
+                        yield f"data: {json.dumps(thought)}\n\n"
+                    cache_step = {'type': 'thinking', 'stage': 'cache', 'title': f'Semantic cache hit ({cache_sim:.2f})', 'detail': 'Returning cached answer directly without calling LLM.'}
+                    recorded_thoughts.append(cache_step)
+                    yield f"data: {json.dumps(cache_step)}\n\n"
+                    cache_chips = [{'type': 'cache', 'label': 'Semantic Cache', 'count': f'{cache_sim:.2f} sim'}]
+                    yield f"data: {json.dumps({'type': 'chips', 'chips': cache_chips})}\n\n"
+                    cache_meta = {'type': 'meta', 'conversation_id': conv_id, 'user_id': req.user_id, 'model_used': 'Semantic Cache', 'routing_reason': cache_reason, 'sources': cached_entry.sources, 'images': cache_img_urls}
+                    yield f"data: {json.dumps(cache_meta)}\n\n"
+                    yield f"data: {json.dumps({'type': 'delta', 'content': cached_entry.response_text})}\n\n"
+                    latency_ms = round((time.perf_counter() - start_time) * 1000, 1)
+                    cache_tokens = {'prompt_tokens': 0, 'context_tokens': 0, 'input': 0, 'output': 0, 'total': 0, 'tokens_per_sec': 0}
+                    yield f"data: {json.dumps({'type': 'done', 'latency_ms': latency_ms, 'tokens': cache_tokens})}\n\n"
+                    threading.Thread(
+                        target=persist_cached_turn,
+                        args=(recorded_thoughts, cache_chips, cache_meta, cache_tokens, latency_ms),
+                        daemon=True,
+                    ).start()
+
+                return StreamingResponse(cache_stream_generator(), media_type="text/event-stream")
+
+            persist_cached_turn(
+                cache_meta={'conversation_id': conv_id, 'user_id': req.user_id, 'model_used': 'Semantic Cache', 'routing_reason': cache_reason, 'sources': cached_entry.sources, 'images': cache_img_urls},
+                cache_latency=round((time.perf_counter() - start_time) * 1000, 1),
+            )
+            return ChatResponse(
+                answer=cached_entry.response_text,
+                conversation_id=conv_id,
+                user_id=req.user_id,
+                model_used="Semantic Cache",
+                routing_reason=cache_reason,
+                sources=cached_entry.sources,
+                images=cache_img_urls,
+                tokens={"input": 0, "output": 0, "total": 0},
+                latency_ms=round((time.perf_counter() - start_time) * 1000, 1),
+            )
+
     matches = []
 
     if not is_chit_chat:
         # Tri-Hybrid Retrieval: pgvector Dense + BM25 Sparse Search (RRF) with fixed >= 0.75 floor
         effective_threshold = max(req.similarity_threshold, 0.75)
+        candidate_k = 8 if RERANKER_AVAILABLE else 3
         matches = hybrid_search_rrf(
             query=user_query,
-            top_k=3,
+            top_k=candidate_k,
             min_score=effective_threshold,
             source_filter=req.source_filter,
         )
@@ -339,14 +449,14 @@ async def chat_endpoint(req: ChatRequest):
             last_user_msgs = [m["content"] for m in history if m["role"] == "user"]
             if last_user_msgs and len(user_query.split()) >= 2:
                 expanded = f"{last_user_msgs[-1]} {user_query}"
-                matches = hybrid_search_rrf(expanded, top_k=3, min_score=effective_threshold)
+                matches = hybrid_search_rrf(expanded, top_k=candidate_k, min_score=effective_threshold)
 
         # Hybrid Retrieval: Neo4j Graph Traversal
         if PDF_RAG_AVAILABLE:
             try:
                 graph_matches = search_graph(
                     user_query,
-                    top_k=2,
+                    top_k=3 if RERANKER_AVAILABLE else 2,
                     source_filter=req.source_filter,
                 )
                 if graph_matches:
@@ -357,6 +467,10 @@ async def chat_endpoint(req: ChatRequest):
                             existing_ids.add(gm["id"])
             except Exception:
                 pass
+
+        # Post-Retrieval Cross-Encoder Reranking
+        if RERANKER_AVAILABLE and matches:
+            matches = rerank_chunks(user_query, matches, top_k=3)
 
     # Extract images and build full raw RAG context
     rag_context = ""
@@ -387,7 +501,7 @@ async def chat_endpoint(req: ChatRequest):
             "Respond warmly, naturally, and concisely in English as Multi-RAG. "
             "Welcome them and invite them to ask questions about their technical documents or diagrams. "
             "Do NOT reference or invent document citations."
-        )
+        ) 
     elif rag_context:
         grounding_rule = (
             "Answer using ONLY the provided [Retrieved Document Knowledge Context] and conversation history. "
@@ -409,7 +523,8 @@ async def chat_endpoint(req: ChatRequest):
         "4. For CLI commands or terminal instructions, ALWAYS place each command in its own fenced code block (```bash\ncommand here\n```). Never leave commands un-fenced or as raw bullet points.\n"
         "5. For step-by-step instructions or workflows, use numbered lists (`1. `, `2. `).\n"
         "6. For features or key points, use standard bullet points (`- **Title**: Details`).\n"
-        "7. Ensure there are two newlines (`\n\n`) between every paragraph, table, list, or heading."
+        "7. Ensure there are two newlines (`\n\n`) between every paragraph, table, list, or heading.\n"
+        "8. Keep your response concise, focused, and complete (under ~650 words) so every table, code block, and list finishes cleanly."
     )
 
     sys_instructions = (
@@ -437,6 +552,7 @@ async def chat_endpoint(req: ChatRequest):
             "breadcrumb": m.get("metadata", {}).get("breadcrumb"),
             "type": m.get("metadata", {}).get("type", "text"),
             "score": round(float(m.get("score", 0.0)), 4),
+            "rerank_score": m.get("rerank_score"),
             "method": m.get("retrieval_method", "vector"),
             "text": m.get("text", "")[:400] + ("..." if len(m.get("text", "")) > 400 else ""),
         }
@@ -447,8 +563,10 @@ async def chat_endpoint(req: ChatRequest):
     # 5. Real-Time Token Streaming Path (SSE)
     if req.stream:
         def stream_generator():
+            recorded_thoughts = []
             # 1. Emit Live Thinking Steps for Query Understanding
             for thought in analyze_query_thoughts(user_query, is_chit_chat):
+                recorded_thoughts.append(thought)
                 yield f"data: {json.dumps(thought)}\n\n"
 
             # 2. Emit Live Thinking Steps for Retrieval & Reranking
@@ -463,6 +581,7 @@ async def chat_endpoint(req: ChatRequest):
                     graph_count=g_c,
                     retrieved_images=[os.path.basename(p) for p in retrieved_images]
                 ):
+                    recorded_thoughts.append(thought)
                     yield f"data: {json.dumps(thought)}\n\n"
 
                 # 3. Emit Dynamic Retrieval Tool Chips
@@ -479,7 +598,9 @@ async def chat_endpoint(req: ChatRequest):
                 yield f"data: {json.dumps({'type': 'chips', 'chips': chips})}\n\n"
 
             # 4. Emit Model Routing Thought
-            yield f"data: {json.dumps(model_thoughts(selected_model, len(rag_context.split())))}\n\n"
+            m_thought = model_thoughts(selected_model, len(rag_context.split()))
+            recorded_thoughts.append(m_thought)
+            yield f"data: {json.dumps(m_thought)}\n\n"
 
             # 5. Send Context Metadata
             meta_event = {
@@ -501,7 +622,7 @@ async def chat_endpoint(req: ChatRequest):
                         model=active_model,
                         messages=full_messages,
                         temperature=0.2,
-                        max_tokens=800,
+                        max_tokens=950,
                         frequency_penalty=0.1,
                         stream=True,
                     )
@@ -513,7 +634,7 @@ async def chat_endpoint(req: ChatRequest):
                             model=active_model,
                             messages=full_messages,
                             temperature=0.2,
-                            max_tokens=500,
+                            max_tokens=600,
                             frequency_penalty=0.1,
                             stream=True,
                         )
@@ -523,7 +644,7 @@ async def chat_endpoint(req: ChatRequest):
                             model=active_model,
                             messages=full_messages,
                             temperature=0.2,
-                            max_tokens=800,
+                            max_tokens=950,
                             frequency_penalty=0.1,
                             stream=True,
                         )
@@ -531,15 +652,24 @@ async def chat_endpoint(req: ChatRequest):
                         raise model_err
 
                 stream_usage = None
+                hit_length_limit = False
                 for chunk in stream_res:
                     if hasattr(chunk, "x_groq") and getattr(chunk.x_groq, "usage", None):
                         stream_usage = chunk.x_groq.usage
                     elif getattr(chunk, "usage", None):
                         stream_usage = chunk.usage
-                    if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
-                        token_text = chunk.choices[0].delta.content
-                        accumulated_tokens.append(token_text)
-                        yield f"data: {json.dumps({'type': 'delta', 'content': token_text})}\n\n"
+                    if chunk.choices:
+                        if chunk.choices[0].finish_reason == "length":
+                            hit_length_limit = True
+                        if chunk.choices[0].delta and chunk.choices[0].delta.content:
+                            token_text = chunk.choices[0].delta.content
+                            accumulated_tokens.append(token_text)
+                            yield f"data: {json.dumps({'type': 'delta', 'content': token_text})}\n\n"
+
+                if hit_length_limit:
+                    notice = "\n\n---\n*Output reached the model's per-request token limit. Ask \"continue\" to see the rest.*"
+                    accumulated_tokens.append(notice)
+                    yield f"data: {json.dumps({'type': 'delta', 'content': notice})}\n\n"
 
             except Exception as stream_err:
                 yield f"data: {json.dumps({'type': 'error', 'detail': str(stream_err)})}\n\n"
@@ -578,7 +708,18 @@ async def chat_endpoint(req: ChatRequest):
             # Yield done immediately so client receives completion without waiting
             yield f"data: {json.dumps(done_event)}\n\n"
 
-            # 6. Record turn in conversation memory asynchronously in background thread
+            # 6. Store in semantic cache (if standalone & complete) and record turn
+            if cacheable_query and query_embedding is not None and full_answer.strip() and not hit_length_limit:
+                semantic_cache.store(
+                    query_text=user_query,
+                    query_embedding=query_embedding,
+                    response_text=full_answer,
+                    sources=formatted_sources,
+                    images=retrieved_images,
+                    model_used=active_model,
+                    source_filter=req.source_filter,
+                )
+
             def persist_turn_async():
                 try:
                     stored_answer = full_answer
@@ -586,7 +727,15 @@ async def chat_endpoint(req: ChatRequest):
                         img_md = "\n\n" + "\n".join([f"![{os.path.basename(p)}](/media/{os.path.basename(p)})" for p in retrieved_images])
                         if "/media/" not in stored_answer:
                             stored_answer += img_md
-                    memory_manager.record_turn(user_query, stored_answer)
+                    assistant_meta = {
+                        "query": user_query,
+                        "thinking_steps": recorded_thoughts,
+                        "chips": chips,
+                        "meta": meta_event,
+                        "tokens": done_event["tokens"],
+                        "latency_ms": latency_ms,
+                    }
+                    memory_manager.record_turn(user_query, stored_answer, assistant_metadata=assistant_meta)
                 except Exception as mem_err:
                     print(f"⚠️ Memory record turn error in stream background: {mem_err}")
 
@@ -626,13 +775,39 @@ async def chat_endpoint(req: ChatRequest):
             "total": usage.total_tokens if usage else 0,
         }
 
+        if cacheable_query and query_embedding is not None and answer.strip():
+            semantic_cache.store(
+                query_text=user_query,
+                query_embedding=query_embedding,
+                response_text=answer,
+                sources=formatted_sources,
+                images=retrieved_images,
+                model_used=selected_model,
+                source_filter=req.source_filter,
+            )
+
         try:
             stored_answer = answer
             if retrieved_images:
                 img_md = "\n\n" + "\n".join([f"![{os.path.basename(p)}](/media/{os.path.basename(p)})" for p in retrieved_images])
                 if "/media/" not in stored_answer:
                     stored_answer += img_md
-            memory_manager.record_turn(user_query, stored_answer)
+            assistant_meta = {
+                "query": user_query,
+                "thinking_steps": [],
+                "chips": [],
+                "meta": {
+                    "conversation_id": conv_id,
+                    "user_id": req.user_id,
+                    "model_used": selected_model,
+                    "routing_reason": route_reason,
+                    "sources": formatted_sources,
+                    "images": img_urls,
+                },
+                "tokens": tokens,
+                "latency_ms": round((time.perf_counter() - start_time) * 1000, 1),
+            }
+            memory_manager.record_turn(user_query, stored_answer, assistant_metadata=assistant_meta)
         except Exception as mem_err:
             print(f"⚠️ Memory record turn error: {mem_err}")
 
@@ -769,11 +944,12 @@ async def upload_document(
         cur.close()
         conn.close()
 
-        # Refresh BM25 index with newly ingested documents
+        # Refresh BM25 index and invalidate semantic cache with newly ingested documents
         try:
             BM25Retriever.get_instance().reload()
         except Exception as bm25_err:
             print(f"⚠️ BM25 reload warning: {bm25_err}")
+        semantic_cache.invalidate()
 
     except Exception as e:
         if not cur.closed:
