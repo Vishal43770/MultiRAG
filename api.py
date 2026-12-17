@@ -251,6 +251,7 @@ class ChatRequest(BaseModel):
     source_filter: Optional[List[str]] = Field(default=None, description="Restrict retrieval to specific source filenames")
     forced_model: Optional[str] = Field(default=None, description="Pin to a specific model (e.g. 8b, 70b)")
     stream: bool = Field(default=True, description="Enable real-time token streaming")
+    bypass_cache: bool = Field(default=False, description="Skip semantic cache lookup (e.g. on regenerate)")
 
 
 class ChatResponse(BaseModel):
@@ -362,7 +363,7 @@ async def chat_endpoint(req: ChatRequest):
 
     if cacheable_query:
         query_embedding = get_embedding(user_query, is_query=True)
-        cache_hit = semantic_cache.lookup(query_embedding, source_filter=req.source_filter)
+        cache_hit = None if req.bypass_cache else semantic_cache.lookup(query_embedding, source_filter=req.source_filter)
         if cache_hit is not None:
             cached_entry, cache_sim = cache_hit
             cache_img_urls = [f"/media/{os.path.basename(p)}" for p in cached_entry.images]
@@ -527,11 +528,18 @@ async def chat_endpoint(req: ChatRequest):
         "8. Keep your response concise, focused, and complete (under ~650 words) so every table, code block, and list finishes cleanly."
     )
 
+    regen_rule = (
+        "\n\nThe user clicked Regenerate. Provide a fresh, differently worded and structured explanation "
+        "while staying strictly faithful to the provided context."
+        if req.bypass_cache
+        else ""
+    )
+
     sys_instructions = (
         f"You are Multi-RAG, an expert technical AI assistant with multi-layer conversation memory. "
         f"The user's name is '{req.user_id}'. Always address them naturally when appropriate. "
         f"Always answer in clear, fluent English unless explicitly asked otherwise. "
-        f"{grounding_rule}\n\n"
+        f"{grounding_rule}{regen_rule}\n\n"
         f"{formatting_rule}\n\n"
         f"Never call yourself ChatGPT, GPT, or OpenAI. You are Multi-RAG."
     )
@@ -616,12 +624,13 @@ async def chat_endpoint(req: ChatRequest):
 
             accumulated_tokens = []
             active_model = selected_model
+            llm_temperature = 0.7 if req.bypass_cache else 0.2
             try:
                 try:
                     stream_res = groq_client.chat.completions.create(
                         model=active_model,
                         messages=full_messages,
-                        temperature=0.2,
+                        temperature=llm_temperature,
                         max_tokens=950,
                         frequency_penalty=0.1,
                         stream=True,
@@ -633,7 +642,7 @@ async def chat_endpoint(req: ChatRequest):
                         stream_res = groq_client.chat.completions.create(
                             model=active_model,
                             messages=full_messages,
-                            temperature=0.2,
+                            temperature=llm_temperature,
                             max_tokens=600,
                             frequency_penalty=0.1,
                             stream=True,
@@ -643,7 +652,7 @@ async def chat_endpoint(req: ChatRequest):
                         stream_res = groq_client.chat.completions.create(
                             model=active_model,
                             messages=full_messages,
-                            temperature=0.2,
+                            temperature=llm_temperature,
                             max_tokens=950,
                             frequency_penalty=0.1,
                             stream=True,
@@ -744,12 +753,13 @@ async def chat_endpoint(req: ChatRequest):
         return StreamingResponse(stream_generator(), media_type="text/event-stream")
 
     # 6. Synchronous Fallback Path (stream=False)
+    llm_temperature = 0.7 if req.bypass_cache else 0.2
     try:
         try:
             response = groq_client.chat.completions.create(
                 model=selected_model,
                 messages=full_messages,
-                temperature=0.2,
+                temperature=llm_temperature,
                 max_tokens=800,
                 frequency_penalty=0.1,
             )
@@ -760,7 +770,7 @@ async def chat_endpoint(req: ChatRequest):
                 response = groq_client.chat.completions.create(
                     model=selected_model,
                     messages=full_messages,
-                    temperature=0.2,
+                    temperature=llm_temperature,
                     max_tokens=800,
                     frequency_penalty=0.1,
                 )

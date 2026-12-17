@@ -508,7 +508,7 @@ function buildCardFooterAndDrawer(cardEl, proseEl, rawViewEl, options) {
       const input = document.getElementById("query-input");
       if (input) {
         input.value = queryText;
-        sendQuery();
+        sendQuery({ bypassCache: true });
       }
     });
   }
@@ -551,7 +551,8 @@ function buildCardFooterAndDrawer(cardEl, proseEl, rawViewEl, options) {
 /* ==========================================================================
    Send Query & Stream SSE
    ========================================================================== */
-async function sendQuery() {
+async function sendQuery(options = {}) {
+  const bypassCache = Boolean(options?.bypassCache);
   const input = document.getElementById("query-input");
   if (!input) return;
 
@@ -598,6 +599,7 @@ async function sendQuery() {
         conversation_id: currentConvId === "new_chat" ? null : currentConvId,
         similarity_threshold: 0.75,
         stream: true,
+        bypass_cache: bypassCache,
       }),
     });
 

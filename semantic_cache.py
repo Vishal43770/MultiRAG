@@ -142,6 +142,11 @@ class InMemorySemanticCache:
 
         with self._lock:
             self._prune_expired(now)
+            # Replace near-identical entry (e.g. after Regenerate) so cache stays fresh
+            self._entries = [
+                e for e in self._entries
+                if not (e.source_filter_key == entry.source_filter_key and float(np.dot(entry.embedding, e.embedding)) >= 0.98)
+            ]
             if len(self._entries) >= self.max_entries:
                 self._entries.pop(0)
             self._entries.append(entry)
