@@ -1,6 +1,8 @@
 import os
 import json
+import threading
 import psycopg2
+from psycopg2 import pool as pg_pool
 import numpy as np
 from dotenv import load_dotenv
 import onnxruntime as ort
@@ -15,6 +17,10 @@ MODEL_DIR = os.path.join(BASE_DIR, "model")
 
 _tokenizer = None
 _session = None
+_db_pool = None
+_db_pool_lock = threading.Lock()
+_db_initialized = False
+_db_init_lock = threading.Lock()
 
 
 def get_model():
@@ -86,41 +92,90 @@ def get_embedding(text: str, is_query: bool = True) -> list[float]:
     return normalized.tolist()
 
 
+class _PooledConnection:
+    """Proxy around a psycopg2 connection whose close() returns it to the pool."""
+
+    def __init__(self, conn_pool, conn):
+        self._pool = conn_pool
+        self._conn = conn
+        self._returned = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None and not self._conn.closed:
+            self._conn.rollback()
+        self.close()
+
+    def close(self):
+        if not self._returned:
+            self._returned = True
+            self._pool.putconn(self._conn)
+
+
+def _get_db_pool():
+    global _db_pool
+    if _db_pool is None:
+        with _db_pool_lock:
+            if _db_pool is None:
+                _db_pool = pg_pool.ThreadedConnectionPool(
+                    minconn=1,
+                    maxconn=10,
+                    dsn=DATABASE_URL,
+                )
+    return _db_pool
+
+
 def get_db_connection():
-    """Establish and return connection to Docker PostgreSQL pgvector."""
-    return psycopg2.connect(DATABASE_URL)
+    """Borrow a pooled connection to Docker PostgreSQL pgvector."""
+    conn_pool = _get_db_pool()
+    return _PooledConnection(conn_pool, conn_pool.getconn())
 
 
-def init_database(dimensions: int = 1024):
-    """Ensure pgvector extension, document_chunks table, and metadata support exist with HNSW index."""
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-    cur.execute(f"""
-        CREATE TABLE IF NOT EXISTS document_chunks (
-            id TEXT PRIMARY KEY,
-            source TEXT NOT NULL,
-            text TEXT NOT NULL,
-            embedding vector({dimensions}),
-            metadata JSONB DEFAULT '{{}}'::jsonb,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-    """)
-    # Add metadata column if existing table lacks it
-    cur.execute("""
-        ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
-    """)
-    cur.execute("""
-        CREATE INDEX IF NOT EXISTS document_chunks_embedding_hnsw_idx 
-        ON document_chunks USING hnsw (embedding vector_cosine_ops);
-    """)
-    cur.execute("""
-        CREATE INDEX IF NOT EXISTS document_chunks_metadata_gin_idx
-        ON document_chunks USING gin (metadata);
-    """)
-    conn.commit()
-    cur.close()
-    conn.close()
+def init_database(dimensions: int = 1024, force: bool = False):
+    """Ensure pgvector extension, document_chunks table, and indexes exist (runs once per process)."""
+    global _db_initialized
+    if _db_initialized and not force:
+        return
+
+    with _db_init_lock:
+        if _db_initialized and not force:
+            return
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS document_chunks (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    embedding vector({dimensions}),
+                    metadata JSONB DEFAULT '{{}}'::jsonb,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            # Add metadata column if existing table lacks it
+            cur.execute("""
+                ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS document_chunks_embedding_hnsw_idx 
+                ON document_chunks USING hnsw (embedding vector_cosine_ops);
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS document_chunks_metadata_gin_idx
+                ON document_chunks USING gin (metadata);
+            """)
+            conn.commit()
+            _db_initialized = True
+        finally:
+            cur.close()
+            conn.close()
 
 
 def download_data_from_db(output_file: str = "embeddings.json") -> int:

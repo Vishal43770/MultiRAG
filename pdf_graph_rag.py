@@ -21,6 +21,7 @@ Features:
 import os
 import re
 import json
+import threading
 from typing import List, Dict, Any, Optional
 import pymupdf  # PyMuPDF
 from dotenv import load_dotenv
@@ -305,6 +306,54 @@ class UnifiedMultimodalChunker:
 # 3. Graph-Based Knowledge Extraction & Neo4j Ingestion
 # ======================================================================================
 
+_shared_driver = None
+_driver_lock = threading.Lock()
+_indexes_initialized = False
+_index_lock = threading.Lock()
+
+_LUCENE_SPECIAL_RE = re.compile(r'([+\-&|!(){}\[\]^"~*?:\\/])')
+
+
+def _escape_lucene(term: str) -> str:
+    return _LUCENE_SPECIAL_RE.sub(r'\\\1', term.strip())
+
+
+def _get_shared_driver(uri: str, user: str, password: str):
+    """Return a shared, thread-safe Neo4j Driver (with built-in connection pooling)."""
+    global _shared_driver
+    if _shared_driver is not None:
+        return _shared_driver
+    with _driver_lock:
+        if _shared_driver is None:
+            driver = GraphDatabase.driver(uri, auth=(user, password))
+            with driver.session() as session:
+                session.run("RETURN 1;")
+            _shared_driver = driver
+            print(f"🔗 Connected to Neo4j at {uri} (pooled driver)")
+    return _shared_driver
+
+
+def _ensure_graph_indexes(driver) -> None:
+    """Create Neo4j full-text and lookup indexes once per process."""
+    global _indexes_initialized
+    if _indexes_initialized:
+        return
+    with _index_lock:
+        if _indexes_initialized:
+            return
+        with driver.session() as session:
+            session.run(
+                "CREATE FULLTEXT INDEX chunk_text_ft IF NOT EXISTS FOR (c:Chunk) ON EACH [c.text];"
+            )
+            session.run(
+                "CREATE FULLTEXT INDEX entity_name_ft IF NOT EXISTS FOR (e:Entity) ON EACH [e.name];"
+            )
+            session.run(
+                "CREATE INDEX entity_name_idx IF NOT EXISTS FOR (e:Entity) ON (e.name);"
+            )
+        _indexes_initialized = True
+
+
 class FlatKnowledgeGraph:
     """Ingests flat typed chunks and entities into Neo4j."""
 
@@ -313,28 +362,50 @@ class FlatKnowledgeGraph:
         self.user = user
         self.password = password
         self.driver = None
+        self._owns_driver = False
 
     def connect(self) -> bool:
         if not NEO4J_AVAILABLE:
             return False
         try:
-            self.driver = GraphDatabase.driver(self.uri, auth=(self.user, self.password))
-            with self.driver.session() as session:
-                session.run("RETURN 1;")
-            print(f"🔗 Connected to Neo4j at {self.uri}")
+            if self.uri == NEO4J_URI and self.user == NEO4J_USER and self.password == NEO4J_PASSWORD:
+                self.driver = _get_shared_driver(self.uri, self.user, self.password)
+                self._owns_driver = False
+            else:
+                self.driver = GraphDatabase.driver(self.uri, auth=(self.user, self.password))
+                with self.driver.session() as session:
+                    session.run("RETURN 1;")
+                self._owns_driver = True
+            _ensure_graph_indexes(self.driver)
             return True
         except Exception:
             return False
 
     def close(self):
-        if self.driver:
+        if self.driver and self._owns_driver:
             self.driver.close()
+        self.driver = None
 
     def extract_entities(self, text: str) -> List[str]:
-        """Extract technical terms and concepts."""
-        candidates = set(re.findall(r"\b[A-Z]{2,}(?:-[0-9]+)?\b|\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", text))
+        """Extract acronyms, proper-noun phrases, and technical/code identifiers."""
+        acronyms = re.findall(r"\b[A-Z]{2,}(?:-[0-9]+)?\b", text)
+        title_phrases = re.findall(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", text)
+        code_terms = re.findall(r"`([A-Za-z0-9_.:-]{3,40})`", text)
+        snake_kebab = re.findall(r"\b[a-z][a-z0-9]*(?:[_-][a-z0-9]+)+\b", text)
+
         stop = {"The Organization", "For Example", "United States", "Table Of", "In Addition"}
-        return [c for c in candidates if c not in stop and len(c) > 2][:8]
+        seen_lower = set()
+        results = []
+        for raw in acronyms + title_phrases + code_terms + snake_kebab:
+            cleaned = raw.strip()
+            low = cleaned.lower()
+            if len(cleaned) <= 2 or cleaned in stop or low in seen_lower:
+                continue
+            seen_lower.add(low)
+            results.append(cleaned)
+            if len(results) >= 10:
+                break
+        return results
 
     def ingest_chunks(self, doc_name: str, chunks: List[Dict[str, Any]]):
         """Insert (:Document)-[:HAS_CHUNK]->(:Chunk)-[:MENTIONS]->(:Entity)."""
@@ -376,7 +447,7 @@ class FlatKnowledgeGraph:
         top_k: int = 3, 
         source_filter: Optional[List[str]] = None
     ) -> List[Dict[str, Any]]:
-        """Query Neo4j knowledge graph by extracting entities/keywords from query."""
+        """Query Neo4j knowledge graph using full-text indexes (no CONTAINS scans)."""
         if not self.driver:
             return []
 
@@ -389,55 +460,71 @@ class FlatKnowledgeGraph:
         }
         keywords = [w for w in words if len(w) >= 3 and w.lower() not in stop_words]
         search_terms = list(dict.fromkeys(entities + keywords))
+        escaped_terms = [_escape_lucene(t) for t in search_terms if _escape_lucene(t)]
 
-        if not search_terms:
+        if not escaped_terms:
             return []
 
-        cypher = """
-            MATCH (parent)-[:HAS_CHUNK]->(c:Chunk)-[:MENTIONS]->(e:Entity)
-            WHERE (
-                toLower(e.name) IN [t IN $terms | toLower(t)]
-                OR any(term IN $terms WHERE toLower(e.name) CONTAINS toLower(term))
-                OR any(term IN $terms WHERE toLower(c.text) CONTAINS toLower(term))
-            )
-        """
-        if source_filter:
-            cypher += " AND (coalesce(parent.name, parent.filename, c.source, '') IN $sources) "
+        lucene_query = " OR ".join(escaped_terms)
+        source_clause = (
+            "WHERE coalesce(parent.name, parent.filename, c.source, '') IN $sources"
+            if source_filter
+            else ""
+        )
 
-        cypher += """
-            RETURN DISTINCT 
+        cypher = f"""
+            CALL () {{
+                CALL db.index.fulltext.queryNodes('entity_name_ft', $lucene_query, {{limit: 25}})
+                YIELD node AS e, score AS raw_score
+                MATCH (parent)-[:HAS_CHUNK]->(c:Chunk)-[:MENTIONS]->(e)
+                {source_clause}
+                RETURN c, parent, max(raw_score) * 1.2 AS rank_score, collect(DISTINCT e.name) AS matched_entities
+                UNION
+                CALL db.index.fulltext.queryNodes('chunk_text_ft', $lucene_query, {{limit: 25}})
+                YIELD node AS c, score AS raw_score
+                MATCH (parent)-[:HAS_CHUNK]->(c)
+                {source_clause}
+                OPTIONAL MATCH (c)-[:MENTIONS]->(e:Entity)
+                RETURN c, parent, raw_score AS rank_score, collect(DISTINCT e.name)[0..5] AS matched_entities
+            }}
+            WITH c, parent, max(rank_score) AS best_raw_score, head(collect(matched_entities)) AS matched_entities
+            RETURN
                 c.id AS id,
                 c.text AS text,
                 coalesce(parent.name, parent.filename, c.source, 'Knowledge Graph') AS source,
                 coalesce(c.page_number, 1) AS page_number,
                 coalesce(c.type, 'text') AS type,
                 coalesce(c.breadcrumb, '') AS breadcrumb,
-                collect(DISTINCT e.name) AS matched_entities
+                matched_entities,
+                best_raw_score
+            ORDER BY best_raw_score DESC
             LIMIT $limit
         """
         try:
             with self.driver.session() as session:
                 result = session.run(
-                    cypher, 
-                    terms=search_terms, 
-                    sources=source_filter or [], 
-                    limit=top_k
+                    cypher,
+                    lucene_query=lucene_query,
+                    sources=source_filter or [],
+                    limit=top_k,
                 )
                 records = []
                 for record in result:
+                    raw_score = float(record.get("best_raw_score") or 0.0)
+                    norm_score = round(raw_score / (raw_score + 2.0), 4) if raw_score > 0.0 else 0.0
                     matched_ents = record.get("matched_entities", [])
                     meta = {
                         "page_number": record.get("page_number", 1),
                         "type": record.get("type", "text"),
                         "breadcrumb": record.get("breadcrumb", ""),
                         "matched_entities": matched_ents,
-                        "retrieval_type": "graph_traversal",
+                        "retrieval_type": "graph_fulltext",
                     }
                     records.append({
                         "id": record["id"],
                         "source": f"{record.get('source', 'Knowledge Graph')} [Graph/Neo4j]",
                         "text": record["text"],
-                        "score": 0.95,
+                        "score": norm_score,
                         "metadata": meta,
                     })
                 return records
