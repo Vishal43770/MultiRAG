@@ -529,8 +529,10 @@ async def chat_endpoint(req: ChatRequest):
     )
 
     regen_rule = (
-        "\n\nThe user clicked Regenerate. Provide a fresh, differently worded and structured explanation "
-        "while staying strictly faithful to the provided context."
+        "\n\nIMPORTANT — REGENERATE REQUEST: The user clicked Regenerate because they want a DIFFERENT answer. "
+        "Do NOT repeat or copy the phrasing or structure of your previous response in the conversation history. "
+        "Use a fresh explanation style, different examples/analogies, and a different section order while staying "
+        "strictly faithful to the provided context."
         if req.bypass_cache
         else ""
     )
@@ -624,7 +626,8 @@ async def chat_endpoint(req: ChatRequest):
 
             accumulated_tokens = []
             active_model = selected_model
-            llm_temperature = 0.7 if req.bypass_cache else 0.2
+            llm_temperature = 0.9 if req.bypass_cache else 0.2
+            llm_presence_penalty = 0.5 if req.bypass_cache else 0.0
             try:
                 try:
                     stream_res = groq_client.chat.completions.create(
@@ -633,6 +636,7 @@ async def chat_endpoint(req: ChatRequest):
                         temperature=llm_temperature,
                         max_tokens=950,
                         frequency_penalty=0.1,
+                        presence_penalty=llm_presence_penalty,
                         stream=True,
                     )
                 except Exception as model_err:
@@ -645,6 +649,7 @@ async def chat_endpoint(req: ChatRequest):
                             temperature=llm_temperature,
                             max_tokens=600,
                             frequency_penalty=0.1,
+                            presence_penalty=llm_presence_penalty,
                             stream=True,
                         )
                     elif any(k in err_str for k in ["model_not_found", "404", "decommissioned", "model_terms_required"]):
@@ -655,6 +660,7 @@ async def chat_endpoint(req: ChatRequest):
                             temperature=llm_temperature,
                             max_tokens=950,
                             frequency_penalty=0.1,
+                            presence_penalty=llm_presence_penalty,
                             stream=True,
                         )
                     else:
@@ -753,7 +759,8 @@ async def chat_endpoint(req: ChatRequest):
         return StreamingResponse(stream_generator(), media_type="text/event-stream")
 
     # 6. Synchronous Fallback Path (stream=False)
-    llm_temperature = 0.7 if req.bypass_cache else 0.2
+    llm_temperature = 0.9 if req.bypass_cache else 0.2
+    llm_presence_penalty = 0.5 if req.bypass_cache else 0.0
     try:
         try:
             response = groq_client.chat.completions.create(
@@ -762,6 +769,7 @@ async def chat_endpoint(req: ChatRequest):
                 temperature=llm_temperature,
                 max_tokens=800,
                 frequency_penalty=0.1,
+                presence_penalty=llm_presence_penalty,
             )
         except Exception as groq_err:
             err_str = str(groq_err).lower()
@@ -773,6 +781,7 @@ async def chat_endpoint(req: ChatRequest):
                     temperature=llm_temperature,
                     max_tokens=800,
                     frequency_penalty=0.1,
+                    presence_penalty=llm_presence_penalty,
                 )
             else:
                 raise groq_err
