@@ -39,6 +39,13 @@ try:
 except ImportError:
     EMBEDDING_AVAILABLE = False
 
+# Import Vision OCR analyzer if available
+try:
+    from image_handler import analyze_image_with_vision
+    VISION_OCR_AVAILABLE = True
+except ImportError:
+    VISION_OCR_AVAILABLE = False
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -112,6 +119,16 @@ class MultimodalPDFExtractor:
                     with open(filepath, "wb") as f:
                         f.write(base_img["image"])
 
+                    placeholder_caption = f"Diagram/Figure on Page {display_page} ({base_img['width']}x{base_img['height']}px)"
+                    caption = placeholder_caption
+                    if VISION_OCR_AVAILABLE:
+                        try:
+                            vision_res = analyze_image_with_vision(filepath)
+                            if vision_res and vision_res.get("composite_text"):
+                                caption = vision_res["composite_text"]
+                        except Exception as vision_err:
+                            print(f"⚠️ Vision OCR skipped for '{filename}': {vision_err}")
+
                     diagrams.append({
                         "id": f"{self.doc_name}_p{display_page}_diag{img_idx + 1}",
                         "page_number": display_page,
@@ -119,7 +136,7 @@ class MultimodalPDFExtractor:
                         "filename": filename,
                         "width": base_img["width"],
                         "height": base_img["height"],
-                        "caption": f"Diagram/Figure on Page {display_page} ({base_img['width']}x{base_img['height']}px)",
+                        "caption": caption,
                     })
             except Exception:
                 continue
